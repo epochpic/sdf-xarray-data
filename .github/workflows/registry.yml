@@ -1,0 +1,51 @@
+name: Attach registry
+
+# Generates registry.txt (the SHA-256 hash of every dataset zip, in pooch
+# registry format) and attaches it to the release. Runs when a release is
+# published, or manually to regenerate it after changing a release's files.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to regenerate registry.txt for pooch
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Generate registry.txt from the release's zip files
+        run: |
+          set -euo pipefail
+          release_id=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)
+          {
+            echo "# SHA-256 hashes of the dataset zips in release $TAG, in pooch registry format."
+            gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" \
+              --jq '.[] | select(.name | endswith(".zip")) | [.name, .id, (.digest // "")] | @tsv' |
+            while IFS=$'\t' read -r name id digest; do
+              if [ -z "$digest" ]; then
+                # GitHub records a digest for every upload, but fall back to
+                # downloading and hashing the file if one is missing
+                digest=$(gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$id" | sha256sum | cut -d' ' -f1)
+              fi
+              echo "$name ${digest#sha256:}"
+            done | LC_ALL=C sort
+          } > registry.txt
+          if [ "$(grep -vc '^#' registry.txt)" -eq 0 ]; then
+            echo "::error::Release $TAG has no .zip files"
+            exit 1
+          fi
+          cat registry.txt
+
+      - name: Attach registry.txt to the release
+        run: gh release upload "$TAG" registry.txt --clobber
